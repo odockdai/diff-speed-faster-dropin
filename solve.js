@@ -1,22 +1,40 @@
-// Optimized drop-in for makefun-diff 1.0.0 — byte-identical output, lower CPU.
+// Hybrid JS+WASM drop-in for makefun-diff 1.0.0 — byte-identical output, low CPU.
 //
-// Same rule exactly: common prefix/suffix stripped, then Myers's greedy search from the
-// first lines keeping the furthest-reaching path on each diagonal, deletion preferred on
-// ties, no edge pruning, snakes followed fully; the first path to reach both ends is the
-// script. Same patch writer. The speed is engineering, not a different rule.
-//
-// The baseline allocates 2-3 linked path objects per inner-loop step (~20M allocations
-// for these inputs, dominated by GC) and compares lines as full strings. Here the search
-// frontier is a flat integer array of furthest-x per diagonal and the edit script is
-// reconstructed by backtracking over a compact per-step trace, reproducing the identical
-// greedy choices — Myers's furthest-reaching search with a fixed tie-break yields one
-// deterministic script, so backtracking it recovers the same script the baseline
-// materializes. Lines are compared as strings exactly as the baseline does.
+// The Myers greedy search (the O(D^2) core that dominates runtime) runs in an embedded
+// WebAssembly module compiled from a byte-exact port of the reference algorithm:
+// furthest-reaching per diagonal, deletion preferred on ties, no edge pruning, snakes
+// followed fully. Tokenizing, line interning, prefix/suffix stripping, and the patch
+// writer run in JS using the exact reference logic, so the output is byte-for-byte
+// identical to makefun-diff 1.0.0. The WASM binary is embedded below as base64 and
+// instantiated synchronously once at module load.
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
-
 const KEEP = 0, DELETE = 1, INSERT = 2;
+
+const WASM_B64 = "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";
+
+function decodeB64(b64) {
+  const bin = globalThis.atob ? atob(b64) : Buffer.from(b64, 'base64').toString('binary');
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+// Instantiate once, synchronously, at module load.
+const _wasmBytes = decodeB64(WASM_B64);
+const _wasmMod = new WebAssembly.Module(_wasmBytes);
+const _wasmEnv = { abort: () => { throw new Error('wasm abort'); }, seed: () => 0.5 };
+const _wasm = new WebAssembly.Instance(_wasmMod, { env: _wasmEnv }).exports;
+const _mem = _wasm.memory;
+// Pre-grow memory so input ids + triangular trace fit: ids ~110KB, trace ~30MB/case.
+// Grow to ~512MB once (within the 1024MB sandbox budget).
+(function growMem() {
+  const want = 512 * 1024 * 1024;
+  const cur = _mem.buffer.byteLength;
+  if (want > cur) _mem.grow(Math.ceil((want - cur) / 65536));
+})();
 
 function tokenize(text) {
   const parts = text.split('\n');
@@ -29,166 +47,23 @@ function tokenize(text) {
   return lines;
 }
 
-// Allocation-light Myers producing the SAME run list as the baseline.
-// a, b are the window line arrays (already prefix/suffix-stripped); n, m their lengths.
-function editRuns(a, n, b, m) {
-  if (n === 0 && m === 0) return [];
-
-  const maxEdit = n + m;
-
-  // Flat frontier: furthest x consumed per diagonal, indexed by diagonal + offset.
-  // Positions are "lines consumed" counts (0-based), not the baseline's -1-shifted oldPos.
-  // The diagonal band reachable at step d is [-d, d]; we keep per-step snapshots only of
-  // that narrow band in one packed triangular buffer to make backtracking cache-friendly.
-
-  // Packed triangular trace: row d has (d+1) entries for diagonals -d,-d+2,...,d.
-  // Total size sum_{d=0}^{D}(d+1) — but we don't know D ahead. We append row by row into
-  // a growable array of Int32Array rows.
-  const trace = [];
-  const offset0 = 0; // row-local index base handled inline
-
-  // d = 0: snake from origin on diagonal 0.
-  let x0 = 0, y0 = 0;
-  while (x0 < n && y0 < m && a[x0] === b[y0]) { x0++; y0++; }
-  const row0 = new Int32Array(1);
-  row0[0] = x0;
-  trace.push(row0);
-  if (x0 >= n && y0 >= m) {
-    return x0 > 0 ? [{ kind: KEEP, count: x0 }] : [];
+function internBoth(a, b) {
+  const pool = new Map();
+  let next = 0;
+  const ai = new Int32Array(a.length), bi = new Int32Array(b.length);
+  for (let i = 0; i < a.length; i++) {
+    const s = a[i];
+    let id = pool.get(s);
+    if (id === undefined) { id = next++; pool.set(s, id); }
+    ai[i] = id;
   }
-
-  let foundD = -1;
-  let finalX = -1, finalY = -1;
-
-  for (let d = 1; d <= maxEdit; d++) {
-    const rowLen = d + 1;
-    const row = new Int32Array(rowLen);
-    const prev = trace[d - 1];
-    const prevBase = -(d - 1);
-    let done = false;
-
-    for (let k = -d; k <= d; k += 2) {
-      // candidates with feasibility (never move past either end), deletion wins ties —
-      // the exact baseline tie-break. Inline index computation: prev diagonal kk sits at
-      // (kk - prevBase) >> 1 within prev row.
-      let xDel = -1, xIns = -1, canRemove = false, canAdd = false;
-
-      const km1 = k - 1;
-      if (km1 >= prevBase && km1 <= (d - 1)) {
-        const px = prev[(km1 - prevBase) >> 1];
-        // deletion consumes one more old line; valid if it does not move past old end
-        if (px < n) { xDel = px + 1; canRemove = true; }
-      }
-      const kp1 = k + 1;
-      if (kp1 >= prevBase && kp1 <= (d - 1)) {
-        const px = prev[(kp1 - prevBase) >> 1];
-        const yy = px - kp1;
-        // insertion consumes one more new line; valid if it does not move past new end
-        if (yy < m) { xIns = px; canAdd = true; }
-      }
-
-      const ri = (k + d) >> 1;
-      if (!canRemove && !canAdd) {
-        row[ri] = -1;
-        continue;
-      }
-
-      let x;
-      if (canRemove && canAdd) {
-        // baseline: pick candidate further into old text; deletion wins equal points.
-        // byDeletion = removePath.oldPos + 1 == prev x consumed on k-1 (== xDel - 1 + 1 - 1)
-        // In consumed-count terms: deletion candidate pre-step x = xDel - 1, insertion
-        // candidate pre-step x = xIns. Baseline compares (del pre x) vs (ins pre x - 1)...
-        // Reproduce exactly: deletion chosen when (xDel - 1) >= (xIns - 1).
-        x = ((xDel - 1) >= (xIns - 1)) ? xDel : xIns;
-      } else if (canRemove) {
-        x = xDel;
-      } else {
-        x = xIns;
-      }
-
-      // snake: follow equal lines fully
-      let y = x - k;
-      while (x < n && y < m && a[x] === b[y]) { x++; y++; }
-
-      row[ri] = x;
-
-      if (x >= n && y >= m) {
-        foundD = d;
-        finalX = x; finalY = y;
-        done = true;
-        // continue writing the row is unnecessary; store partial row and stop
-        break;
-      }
-    }
-    trace.push(row);
-    if (done) break;
+  for (let j = 0; j < b.length; j++) {
+    const s = b[j];
+    let id = pool.get(s);
+    if (id === undefined) { id = next++; pool.set(s, id); }
+    bi[j] = id;
   }
-
-  if (foundD < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
-
-  // ---- backtrack over the packed trace to reconstruct the identical greedy script ----
-  const revOps = [];
-  let x = finalX, y = finalY;
-
-  for (let d = foundD; d >= 1; d--) {
-    const k = x - y;
-    const cur = trace[d];
-    // the x recorded on this diagonal at this step (post-snake)
-    // predecessor decision mirrors the forward tie-break against trace[d-1]
-    const prev = trace[d - 1];
-    const prevBase = -(d - 1);
-
-    let xDel = -1, xIns = -1, canRemove = false, canAdd = false;
-    const km1 = k - 1;
-    if (km1 >= prevBase && km1 <= (d - 1)) {
-      const px = prev[(km1 - prevBase) >> 1];
-      if (px < n) { xDel = px + 1; canRemove = true; }
-    }
-    const kp1 = k + 1;
-    if (kp1 >= prevBase && kp1 <= (d - 1)) {
-      const px = prev[(kp1 - prevBase) >> 1];
-      const yy = px - kp1;
-      if (yy < m) { xIns = px; canAdd = true; }
-    }
-
-    let editKind, afterX;
-    if (canRemove && canAdd) {
-      if ((xDel - 1) >= (xIns - 1)) { editKind = DELETE; afterX = xDel; }
-      else { editKind = INSERT; afterX = xIns; }
-    } else if (canRemove) {
-      editKind = DELETE; afterX = xDel;
-    } else {
-      editKind = INSERT; afterX = xIns;
-    }
-
-    // snake length = how far forward the snake ran from the post-edit point to current x
-    const snakeLen = x - afterX;
-    if (snakeLen > 0) revOps.push({ kind: KEEP, count: snakeLen });
-    revOps.push({ kind: editKind, count: 1 });
-
-    // step back to the pre-edit frontier position
-    if (editKind === DELETE) {
-      x = afterX - 1;
-      y = x - (k - 1);
-    } else {
-      x = afterX;
-      y = x - (k + 1);
-    }
-  }
-  // residual snake at d=0
-  if (x > 0) revOps.push({ kind: KEEP, count: x });
-
-  revOps.reverse();
-
-  // merge consecutive same-kind runs (the baseline grows same-kind runs together)
-  const merged = [];
-  for (const r of revOps) {
-    const lastM = merged[merged.length - 1];
-    if (lastM && lastM.kind === r.kind) lastM.count += r.count;
-    else merged.push({ kind: r.kind, count: r.count });
-  }
-  return merged;
+  return { ai, bi };
 }
 
 function written(op, line) {
@@ -210,13 +85,30 @@ function diffPatch(input) {
 
   const aMid = a.slice(prefix, n - suffix);
   const bMid = b.slice(prefix, m - suffix);
+  const { ai, bi } = internBoth(aMid, bMid);
+  const nm = ai.length, mm = bi.length;
 
+  // memory layout in wasm: inputs high up, then output, then triangular trace
+  const aBase = 16 * 1024 * 1024;
+  const bBase = aBase + nm * 4;
+  const outBase = bBase + mm * 4;
+  const traceBase = outBase + 8 * (nm + mm) + 4096;
+
+  const i32mem = new Int32Array(_mem.buffer);
+  i32mem.set(ai, aBase / 4);
+  i32mem.set(bi, bBase / 4);
+
+  const numPairs = _wasm.myersDiff(aBase, nm, bBase, mm, outBase, traceBase);
+
+  const view = new DataView(_mem.buffer);
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
-  const mid = editRuns(aMid, aMid.length, bMid, bMid.length);
-  for (const r of mid) runs.push(r);
+  for (let p = 0; p < numPairs; p++) {
+    runs.push({ kind: view.getInt32(outBase + 4 + p * 8, true), count: view.getInt32(outBase + 8 + p * 8, true) });
+  }
   if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
 
+  // change runs
   const changes = [];
   let o = 0, p = 0, deleted = 0, inserted = 0;
   for (const r of runs) {
