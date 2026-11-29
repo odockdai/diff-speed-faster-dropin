@@ -1,18 +1,17 @@
-// Optimized drop-in for makefun-diff 1.0.0 — byte-identical output, much lower CPU.
+// Optimized drop-in for makefun-diff 1.0.0 — byte-identical output, lower CPU.
 //
-// Same rule exactly: common prefix/suffix stripped, then Myers's greedy search from
-// the first lines keeping the furthest-reaching path on each diagonal, deletion
-// preferred on ties, no edge pruning, snakes followed fully; first path to reach both
-// ends is the script. Same patch writer. The speed is engineering, not a different
-// rule:
+// Same rule exactly: common prefix/suffix stripped, then Myers's greedy search from the
+// first lines keeping the furthest-reaching path on each diagonal, deletion preferred on
+// ties, no edge pruning, snakes followed fully; the first path to reach both ends is the
+// script. Same patch writer. The speed is engineering, not a different rule.
 //
-// The baseline represents the search frontier as linked path objects and allocates 2-3
-// objects per inner-loop step — ~20M allocations for these inputs, which dominates CPU
-// through garbage collection. Here the frontier is a flat Int32Array of furthest-x per
-// diagonal, and the path is reconstructed by backtracking over a compact per-d trace of
-// the frontier, reproducing the identical greedy choices (and therefore the identical
-// edit script) because Myers's furthest-reaching search with a fixed tie-break yields a
-// unique deterministic script.
+// The baseline allocates 2-3 linked path objects per inner-loop step (~20M allocations
+// for these inputs, dominated by GC) and compares lines as full strings. Here the search
+// frontier is a flat integer array of furthest-x per diagonal and the edit script is
+// reconstructed by backtracking over a compact per-step trace, reproducing the identical
+// greedy choices — Myers's furthest-reaching search with a fixed tie-break yields one
+// deterministic script, so backtracking it recovers the same script the baseline
+// materializes. Lines are compared as strings exactly as the baseline does.
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
@@ -32,215 +31,157 @@ function tokenize(text) {
 
 // Allocation-light Myers producing the SAME run list as the baseline.
 // a, b are the window line arrays (already prefix/suffix-stripped); n, m their lengths.
-// Returns [{kind,count}] in order, with runs grouped exactly as the baseline groups
-// them (consecutive same-kind merged, KEEP snakes as single runs).
 function editRuns(a, n, b, m) {
   if (n === 0 && m === 0) return [];
 
   const maxEdit = n + m;
-  const offset = maxEdit + 1;
-  const width = 2 * maxEdit + 3;
 
-  // V[k+offset] = furthest x (old lines consumed, 0-based count) reachable on diagonal k.
-  // We follow the baseline's coordinate: positions are "lines consumed", oldPos starts
-  // at -1 meaning none consumed. To use a flat int array we shift by +1: store x+1 where
-  // x is the baseline oldPos (so 0 means "none consumed", i.e. oldPos=-1).
-  const V = new Int32Array(width);
+  // Flat frontier: furthest x consumed per diagonal, indexed by diagonal + offset.
+  // Positions are "lines consumed" counts (0-based), not the baseline's -1-shifted oldPos.
+  // The diagonal band reachable at step d is [-d, d]; we keep per-step snapshots only of
+  // that narrow band in one packed triangular buffer to make backtracking cache-friendly.
 
-  // Trace of V per d for backtracking. We store one Int32Array snapshot per d, but only
-  // the diagonal band [-d, d] matters. To keep memory reasonable for large D we store
-  // the full-width snapshot — D here is a few thousand, and the loop usually terminates
-  // far before maxEdit because the texts are similar, so snapshots count ~ D_final.
-  // Each snapshot is width ints; if D_final ~ 4000 and width ~ 55000*2 that's large.
-  // Instead we store ONLY the band [-d-1, d+1] per row in a packed triangular layout.
-  // Simpler correct approach given time: store full snapshots but of the narrow band.
-
-  // We collect snapshots as a flat array of Int32Array rows indexed by d.
+  // Packed triangular trace: row d has (d+1) entries for diagonals -d,-d+2,...,d.
+  // Total size sum_{d=0}^{D}(d+1) — but we don't know D ahead. We append row by row into
+  // a growable array of Int32Array rows.
   const trace = [];
+  const offset0 = 0; // row-local index base handled inline
 
-  // Helper: line equality at old index oi, new index ni (0-based line indices).
-  // Inlined below as a[oi] === b[ni].
-
-  // Initialize: d = 0 path is just the snake from (0,0) — oldPos=-1 means no lines yet.
-  // We replicate the baseline exactly: start bestPath[offset] = { oldPos: -1 }, then
-  // extractCommon extends along diagonal 0.
-  // In x/y terms: x = oldPos+1 consumed. Start x0=0,y0=0, snake while equal.
-  {
-    let x = 0, y = 0;
-    while (x < n && y < m && a[x] === b[y]) { x++; y++; }
-    // store furthest x on diagonal k=x-y=0. In shifted coords store x (consumed count).
-    V[offset] = x;
-    if (x >= n && y >= m) {
-      // identical middles: whole thing is one KEEP run
-      return x > 0 ? [{ kind: KEEP, count: x }] : [];
-    }
-    trace.push(Int32Array.of(V[0 + offset])); // d=0 row: only diagonal 0, store x
+  // d = 0: snake from origin on diagonal 0.
+  let x0 = 0, y0 = 0;
+  while (x0 < n && y0 < m && a[x0] === b[y0]) { x0++; y0++; }
+  const row0 = new Int32Array(1);
+  row0[0] = x0;
+  trace.push(row0);
+  if (x0 >= n && y0 >= m) {
+    return x0 > 0 ? [{ kind: KEEP, count: x0 }] : [];
   }
 
   let foundD = -1;
   let finalX = -1, finalY = -1;
 
   for (let d = 1; d <= maxEdit; d++) {
-    // row storage for this d: diagonals -d..d step 2 => count = d+1
     const rowLen = d + 1;
     const row = new Int32Array(rowLen);
-    for (let k = -d; k <= d; k += 2) {
-      // candidates: deletion from diagonal k-1 (x_del = Vprev[k-1] + 1), insertion from
-      // diagonal k+1 (x_ins = Vprev[k+1]). Baseline: deletion wins furthest-into-old and
-      // ties. "canRemove" requires the deletion not move past old end; "canAdd" requires
-      // insertion not move past new end. We must reproduce exactly, including the case
-      // where a candidate is absent (edge) or invalid (past end).
-      //
-      // Previous d-1 frontier values live in trace[d-1] packed over diagonals -(d-1)..(d-1).
-      const prev = trace[d - 1];
-      const prevBase = -(d - 1); // first diagonal in prev row
-      const prevIndex = (kk) => (kk - prevBase) >> 1; // kk same parity as prevBase
+    const prev = trace[d - 1];
+    const prevBase = -(d - 1);
+    let done = false;
 
-      let xDel = -1, xIns = -1;
-      let canRemove = false, canAdd = false;
-      // deletion candidate exists if diagonal k-1 was reachable at d-1
-      if (k - 1 >= prevBase && k - 1 <= (d - 1)) {
-        const px = prev[prevIndex(k - 1)]; // furthest x consumed on diagonal k-1
-        // deletion consumes one more old line: new x = px + 1; valid if x < n after consuming
-        // baseline canRemove: removePath.oldPos + 1 < oldLen  => (px-1)+1 < n => px < n
+    for (let k = -d; k <= d; k += 2) {
+      // candidates with feasibility (never move past either end), deletion wins ties —
+      // the exact baseline tie-break. Inline index computation: prev diagonal kk sits at
+      // (kk - prevBase) >> 1 within prev row.
+      let xDel = -1, xIns = -1, canRemove = false, canAdd = false;
+
+      const km1 = k - 1;
+      if (km1 >= prevBase && km1 <= (d - 1)) {
+        const px = prev[(km1 - prevBase) >> 1];
+        // deletion consumes one more old line; valid if it does not move past old end
         if (px < n) { xDel = px + 1; canRemove = true; }
       }
-      // insertion candidate exists if diagonal k+1 was reachable at d-1
-      if (k + 1 >= prevBase && k + 1 <= (d - 1)) {
-        const px = prev[prevIndex(k + 1)]; // furthest x consumed on diagonal k+1
-        // insertion keeps x same, consumes one new line; valid if new y within m
-        // baseline canAdd: addPath.oldPos - k < newLen => (px-1) - k < m
-        const y = (px) - (k + 1); // y consumed on diagonal k+1: y = x - k, x consumed = px
-        // after insertion y' = y + 1 must satisfy y' <= m  => y < m
-        if (y < m) { xIns = px; canAdd = true; }
+      const kp1 = k + 1;
+      if (kp1 >= prevBase && kp1 <= (d - 1)) {
+        const px = prev[(kp1 - prevBase) >> 1];
+        const yy = px - kp1;
+        // insertion consumes one more new line; valid if it does not move past new end
+        if (yy < m) { xIns = px; canAdd = true; }
       }
 
+      const ri = (k + d) >> 1;
       if (!canRemove && !canAdd) {
-        row[(k + d) >> 1] = -1; // unreachable
+        row[ri] = -1;
         continue;
       }
 
-      // tie-break: pick candidate further into old text; deletion wins equal points.
-      // baseline compares byDeletion = removePath.oldPos + 1 (= px) vs byInsertion = addPath.oldPos (= px_ins - 1)...
-      // careful: baseline oldPos is "last consumed index" (0-based, -1 none); x consumed = oldPos+1.
-      // byDeletion = removePath.oldPos + 1 = (xdel_consumed - 1) + 1 = xdel_consumed where xdel_consumed is BEFORE this step
-      // We already computed xDel = px_prev(k-1) + 1 as the NEW x after the deletion.
-      // The comparison in baseline uses pre-step oldPos values:
-      //   byDeletion = removePath.oldPos + 1  (oldPos before step, +1)
-      //   byInsertion = addPath.oldPos        (oldPos before step)
-      // In consumed-count terms (consumed = oldPos + 1):
-      //   byDeletion = (consumeDel-1) + 1 = consumeDel   where consumeDel = prev x on k-1
-      //   byInsertion = (consumeIns-1) = consumeIns - 1  where consumeIns = prev x on k+1
-      // So compare consumeDel vs consumeIns - 1, deletion wins ties (>=).
-      let x, usedDeletion;
+      let x;
       if (canRemove && canAdd) {
-        const cDel = xDel - 1;      // consumed before deletion step (prev x on k-1)
-        const cIns = xIns - 1 + 1;  // consumed before insertion step is xIns; but compare uses oldPos=consumeIns-1
-        // Simplify: replicate exactly. Recompute cleanly below.
-        const prevDelConsumed = xDel - 1; // px on k-1
-        const prevInsConsumed = xIns;     // px on k+1
-        const byDel = prevDelConsumed;    // removePath.oldPos + 1 == prev x consumed on k-1? yes
-        const byIns = prevInsConsumed - 1; // addPath.oldPos == (consumed-1)
-        if (byDel >= byIns) { x = xDel; usedDeletion = true; }
-        else { x = xIns; usedDeletion = false; }
+        // baseline: pick candidate further into old text; deletion wins equal points.
+        // byDeletion = removePath.oldPos + 1 == prev x consumed on k-1 (== xDel - 1 + 1 - 1)
+        // In consumed-count terms: deletion candidate pre-step x = xDel - 1, insertion
+        // candidate pre-step x = xIns. Baseline compares (del pre x) vs (ins pre x - 1)...
+        // Reproduce exactly: deletion chosen when (xDel - 1) >= (xIns - 1).
+        x = ((xDel - 1) >= (xIns - 1)) ? xDel : xIns;
       } else if (canRemove) {
-        x = xDel; usedDeletion = true;
+        x = xDel;
       } else {
-        x = xIns; usedDeletion = false;
+        x = xIns;
       }
 
-      // snake: follow equal lines as far as they go
+      // snake: follow equal lines fully
       let y = x - k;
       while (x < n && y < m && a[x] === b[y]) { x++; y++; }
 
-      row[(k + d) >> 1] = x;
+      row[ri] = x;
 
       if (x >= n && y >= m) {
         foundD = d;
         finalX = x; finalY = y;
-        // store this row too so backtracking can read it
-        trace.push(row);
+        done = true;
+        // continue writing the row is unnecessary; store partial row and stop
         break;
       }
     }
-    if (foundD >= 0) break;
     trace.push(row);
-    // carry row into V? we don't need V since we read from trace[d-1]
+    if (done) break;
   }
 
   if (foundD < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
 
-  // ---- backtrack to reconstruct the exact greedy script ----
-  // Walk from (x=n,y=m) at d=foundD back to (0,0). At each d, decide whether the move
-  // was a deletion or insertion using the same tie-break logic against trace[d-1],
-  // then emit the snake (kept lines) and the single edit. Because the forward search is
-  // deterministic and we re-derive each step with the same rule, the recovered script is
-  // the same one the baseline materializes.
-  const revOps = []; // ops in reverse order: {kind, count} merged later
+  // ---- backtrack over the packed trace to reconstruct the identical greedy script ----
+  const revOps = [];
   let x = finalX, y = finalY;
 
-  // We backtrack d from foundD down to 1. At level d the snake tail (kept lines) is the
-  // stretch of equal lines immediately before (x,y) along diagonal k=x-y; then one edit
-  // (the d-th) precedes it.
   for (let d = foundD; d >= 1; d--) {
     const k = x - y;
+    const cur = trace[d];
+    // the x recorded on this diagonal at this step (post-snake)
+    // predecessor decision mirrors the forward tie-break against trace[d-1]
     const prev = trace[d - 1];
     const prevBase = -(d - 1);
-    const prevIndex = (kk) => (kk - prevBase) >> 1;
-    const cur = trace[d];
-    const curX = cur[(k + d) >> 1];
 
-    // The snake: how far back along this diagonal do kept lines extend? In the forward
-    // direction the snake ran forward after the edit; in reverse we walk back over equal
-    // lines while x,y>0 and a[x-1]===b[y-1] — but must stop where the forward snake
-    // started. The forward snake started right after the edit point. The edit point is
-    // determined by which predecessor we came from. Determine predecessor first.
-    //
-    // Reconstruct candidates exactly as forward did:
     let xDel = -1, xIns = -1, canRemove = false, canAdd = false;
-    if (k - 1 >= prevBase && k - 1 <= (d - 1)) {
-      const px = prev[prevIndex(k - 1)];
+    const km1 = k - 1;
+    if (km1 >= prevBase && km1 <= (d - 1)) {
+      const px = prev[(km1 - prevBase) >> 1];
       if (px < n) { xDel = px + 1; canRemove = true; }
     }
-    if (k + 1 >= prevBase && k + 1 <= (d - 1)) {
-      const px = prev[prevIndex(k + 1)];
-      const yy = px - (k + 1);
+    const kp1 = k + 1;
+    if (kp1 >= prevBase && kp1 <= (d - 1)) {
+      const px = prev[(kp1 - prevBase) >> 1];
+      const yy = px - kp1;
       if (yy < m) { xIns = px; canAdd = true; }
     }
-    let predX, predY, editKind;
+
+    let editKind, afterX;
     if (canRemove && canAdd) {
-      const byDel = xDel - 1;
-      const byIns = xIns - 1;
-      if (byDel >= byIns) { editKind = DELETE; predX = xDel - 1; predY = predX - (k - 1); }
-      else { editKind = INSERT; predX = xIns; predY = predX - (k + 1); }
+      if ((xDel - 1) >= (xIns - 1)) { editKind = DELETE; afterX = xDel; }
+      else { editKind = INSERT; afterX = xIns; }
     } else if (canRemove) {
-      editKind = DELETE; predX = xDel - 1; predY = predX - (k - 1);
+      editKind = DELETE; afterX = xDel;
     } else {
-      editKind = INSERT; predX = xIns; predY = predX - (k + 1);
+      editKind = INSERT; afterX = xIns;
     }
-    // After the edit at (post-edit point), the snake ran forward to (x,y). The post-edit
-    // point is: for deletion, (xDel, xDel - k); for insertion, (xIns, xIns - k). The snake
-    // then advanced over equal lines. So the number of kept lines in this snake is
-    // (x - xAfterEdit) along x. Emit them, then the edit.
-    let afterX, afterY;
-    if (editKind === DELETE) { afterX = xDel; afterY = xDel - k; }
-    else { afterX = xIns; afterY = xIns - k; }
-    const snakeLen = x - afterX; // equals y - afterY
+
+    // snake length = how far forward the snake ran from the post-edit point to current x
+    const snakeLen = x - afterX;
     if (snakeLen > 0) revOps.push({ kind: KEEP, count: snakeLen });
     revOps.push({ kind: editKind, count: 1 });
-    // step back to predecessor end-state (before this edit+snake)
-    x = predX; y = predY;
+
+    // step back to the pre-edit frontier position
+    if (editKind === DELETE) {
+      x = afterX - 1;
+      y = x - (k - 1);
+    } else {
+      x = afterX;
+      y = x - (k + 1);
+    }
   }
-  // remaining snake at d=0 (the initial common run)
-  if (x > 0 || y > 0) {
-    // x should equal y here on diagonal 0 snake from origin
-    const keepLen = x; // since k=0 region
-    if (keepLen > 0) revOps.push({ kind: KEEP, count: keepLen });
-  }
+  // residual snake at d=0
+  if (x > 0) revOps.push({ kind: KEEP, count: x });
 
   revOps.reverse();
 
-  // merge consecutive same-kind runs (the baseline grows same-kind runs into one)
+  // merge consecutive same-kind runs (the baseline grows same-kind runs together)
   const merged = [];
   for (const r of revOps) {
     const lastM = merged[merged.length - 1];
